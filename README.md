@@ -82,9 +82,21 @@ The default capture folder is `~/AstroCaptures`. You can set a different path in
 1. Apply live stream settings independently of capture settings.
 2. Set still resolution, gain, shutter, and DNG/JPEG format. Use **CAPTURE STILL** for one image or choose a burst count and click **BURST**.
 3. In Video Mode, select 1080p or 720p and 20 or 30 fps, then start/stop MP4 recording. The preview returns when recording stops.
+   - Tick **Record straight to this device** to send the video to the browser instead of saving it on the Pi. See *Recording straight to the viewing device* below.
 4. Run **TEST SD WRITE SPEED** against the actual folder selected for saving.
 5. Use **DOWNLOAD ALL · ZIP** to download the folder recursively or **DELETE CAPTURE CONTENTS** to empty it. Delete requires browser confirmation and cannot be undone.
 6. Use **SHUT DOWN RASPBERRY PI** at the bottom of the page to run `sudo shutdown now`. A browser confirmation is required.
+
+## Recording straight to the viewing device
+
+With **Record straight to this device** ticked, the Pi writes nothing to its SD card. The hardware H.264 encoder feeds `ffmpeg`, which only repackages the stream (`-c copy`, very little CPU) into a fragmented MP4, and the browser receives it as one download that grows while recording. Press **STOP & FINISH DOWNLOAD** to close the file.
+
+- Requires `ffmpeg` (already in the install command).
+- Uses lower bitrates than normal recording (1080p 6 Mb/s, 720p 3 Mb/s) so 2.4 GHz Wi-Fi, such as a Pi Zero 2 W's, can keep up.
+- Keep the page and the download open. Closing the tab or cancelling the download stops the recording.
+- If the Wi-Fi drops, the part already downloaded stays playable, because the MP4 is fragmented.
+- If the network is slower than the bitrate, the encoder drops frames instead of filling the Pi's memory.
+- Works in Chrome, Edge and Firefox on desktop and Android. Test Safari on iPhone/iPad before relying on it.
 
 ## Troubleshooting
 

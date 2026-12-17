@@ -32,6 +32,7 @@ from flask import (
     Response,
     abort,
     flash,
+    jsonify,
     redirect,
     render_template_string,
     request,
@@ -96,6 +97,9 @@ VIDEO_RESOLUTIONS = [
 ]
 VIDEO_FPS_OPTIONS = ["20", "30"]
 VIDEO_BITRATES = {"1920x1080": 10_000_000, "1280x720": 5_000_000}
+# Lower bitrates for "record straight to this device" mode, so the Pi's Wi-Fi
+# (2.4 GHz only on a Pi Zero 2 W) can keep up with the live transfer.
+VIDEO_CLIENT_BITRATES = {"1920x1080": 6_000_000, "1280x720": 3_000_000}
 SD_TEST_BYTES = 32 * 1024 * 1024
 # Shutter dropdown values are exposure time in microseconds.
 SHUTTER_OPTIONS = [
@@ -139,6 +143,7 @@ STATE: dict[str, Any] = {
     "video_resolution": "1280x720",
     "video_fps": "30",
     "video_recording": False,
+    "video_mode": "",
     "video_path": "",
     "video_started_at": "",
     "video_metadata": {},
@@ -154,6 +159,11 @@ VIDEO_ENCODER: Any = None
 VIDEO_DESTINATION: Optional[Path] = None
 VIDEO_METADATA_PATH: Optional[Path] = None
 VIDEO_STARTED_MONOTONIC: Optional[float] = None
+# State for the "record straight to this device" mode (no file on the Pi).
+CLIENT_VIDEO_PROC: Optional[subprocess.Popen] = None
+CLIENT_VIDEO_TOKEN: str = ""
+CLIENT_VIDEO_CONSUMED: bool = False
+CLIENT_VIDEO_FILENAME: str = ""
 
 
 class StreamingOutput(io.BufferedIOBase):
@@ -470,13 +480,21 @@ HTML_PAGE = r"""<!doctype html>
       <form id="videoForm" method="post" action="{{ url_for('start_video') }}" class="formbody">
         <div class="field"><label for="video_resolution">Video resolution</label><select id="video_resolution" name="video_resolution">{% for label,value in video_resolutions %}<option value="{{ value }}" {% if state.video_resolution == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
         <div class="field"><label for="video_fps">Frame rate</label><select id="video_fps" name="video_fps">{% for fps in video_fps_options %}<option value="{{ fps }}" {% if state.video_fps == fps %}selected{% endif %}>{{ fps }} fps</option>{% endfor %}</select></div>
+        <div class="field full">
+          <div class="checkrow">
+            <input id="video_to_client" type="checkbox" value="1">
+            <label for="video_to_client">Record straight to this device (nothing is saved on the Pi)</label>
+          </div>
+          <div class="hint">The video is sent to this browser as a single MP4 download that grows while recording, so the Pi's SD card never fills up. Keep this page and the download open until you stop. Uses a lower bitrate (1080p 6 Mb/s, 720p 3 Mb/s) so Wi-Fi can keep up. If the connection drops, the part already downloaded stays playable.</div>
+        </div>
         <div class="field full"><div class="hint">Records a compressed H.264 video inside a standard MP4 container. The live preview pauses while recording and resumes when you stop. 1080p targets 10 Mb/s; 720p targets 5 Mb/s. 20 or 30 fps is requested through camera frame-duration controls; actual timing depends on the sensor mode and system load.</div></div>
         {% if not state.video_recording %}
         <div class="field full"><button id="startVideoButton" class="btn" type="submit">● &nbsp; START MP4 RECORDING</button></div>
         {% else %}
-        <div class="field full"><div class="alert">RECORDING · {{ state.video_path }} · {{ state.video_fps }} fps requested</div><button id="stopVideoButton" class="btn secondary" formaction="{{ url_for('stop_video') }}" formmethod="post" type="submit">■ &nbsp; STOP VIDEO & RESTORE PREVIEW</button></div>
+        <div class="field full"><div class="alert">RECORDING · {% if state.video_mode == 'client' %}sending to your device{% else %}{{ state.video_path }}{% endif %} · {{ state.video_fps }} fps requested</div><button id="stopVideoButton" class="btn secondary" formaction="{{ url_for('stop_video') }}" formmethod="post" type="submit">■ &nbsp; STOP VIDEO & RESTORE PREVIEW</button></div>
         {% endif %}
       </form>
+      <iframe id="videoDownload" title="Video download" style="display:none"></iframe>
       <div class="last"><strong>LAST VIDEO</strong><br>{{ state.last_video }}</div>
     </section>
     <section class="panel">
@@ -510,7 +528,36 @@ HTML_PAGE = r"""<!doctype html>
 <script>
 const captureForm=document.getElementById('captureForm');
 if(captureForm){captureForm.addEventListener('submit',(event)=>{const b=event.submitter;const isBurst=b&&b.value==='burst';captureForm.querySelectorAll('button[type=submit]').forEach((button)=>{button.disabled=true;});if(b){b.textContent=isBurst?'CAPTURING BURST… PLEASE WAIT':'CAPTURING… PLEASE WAIT';}});}
-const videoForm=document.getElementById('videoForm');if(videoForm){videoForm.addEventListener('submit',(event)=>{const b=event.submitter;if(b){b.disabled=true;b.textContent='PLEASE WAIT…';}});}
+const videoForm=document.getElementById('videoForm');
+async function stopClientVideo(button){
+  button.disabled=true;button.textContent='FINISHING DOWNLOAD…';
+  try{await fetch('/video-client/stop',{method:'POST'});}catch(e){}
+  setTimeout(()=>{window.location.href='/';},2500);
+}
+if(videoForm){videoForm.addEventListener('submit',async(event)=>{
+  const b=event.submitter;
+  const toClient=document.getElementById('video_to_client');
+  if(b&&b.id==='startVideoButton'&&toClient&&toClient.checked){
+    event.preventDefault();
+    b.disabled=true;b.textContent='STARTING…';
+    try{
+      const r=await fetch('/video-client/start',{method:'POST',body:new FormData(videoForm)});
+      const data=await r.json();
+      if(!r.ok||!data.ok){throw new Error(data.error||('HTTP '+r.status));}
+      // Starting the download in a hidden iframe keeps this page (and the stop button) open.
+      document.getElementById('videoDownload').src=data.download_url;
+      b.disabled=false;b.id='stopClientVideoButton';b.className='btn secondary';
+      b.textContent='■  STOP & FINISH DOWNLOAD';
+      b.onclick=(e)=>{e.preventDefault();stopClientVideo(b);};
+      toClient.disabled=true;
+    }catch(err){
+      alert('Could not start recording to this device: '+err.message);
+      b.disabled=false;b.textContent='●  START MP4 RECORDING';
+    }
+    return;
+  }
+  if(b){b.disabled=true;b.textContent='PLEASE WAIT…';}
+});}
 </script>
 </body></html>"""
 
@@ -893,6 +940,7 @@ def start_video() -> Any:
                 ),
             }
             STATE["video_recording"] = True
+            STATE["video_mode"] = "pi"
             STATE["video_path"] = str(destination)
             STATE["video_started_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             STATE["last_video"] = f"Recording MP4: {destination} · requested {fps} fps"
@@ -931,6 +979,10 @@ def stop_video() -> Any:
     if not STATE.get("video_recording"):
         flash("No video recording is currently active.", "error")
         return redirect(url_for("index"))
+    if STATE.get("video_mode") == "client":
+        stop_client_video_recording()
+        flash("Recording to your device stopped. The download finishes on its own; preview restored.", "success")
+        return redirect(url_for("index"))
 
     video_path = VIDEO_DESTINATION
     stop_error: Optional[Exception] = None
@@ -962,6 +1014,7 @@ def stop_video() -> Any:
                         f"{video_size_mb:.1f} MiB · {elapsed:.1f}s · sidecar {VIDEO_METADATA_PATH}"
                     )
                 STATE["video_recording"] = False
+                STATE["video_mode"] = ""
                 STATE["video_path"] = ""
                 STATE["video_started_at"] = ""
                 try:
@@ -983,6 +1036,211 @@ def stop_video() -> Any:
     VIDEO_METADATA_PATH = None
     VIDEO_STARTED_MONOTONIC = None
     return redirect(url_for("index"))
+
+
+# ---------------------------------------------------------------------------
+# "Record straight to this device" mode
+#
+# camera -> H264Encoder (hardware) -> ffmpeg stdin (remux only, -c copy)
+#        -> fragmented MP4 on ffmpeg stdout -> streamed HTTP download.
+# Nothing is written to the Pi's storage. Fragmented MP4 (frag_keyframe) can be
+# produced without knowing the final length, and a partial file stays playable.
+# If the client reads more slowly than the encoder produces, the pipes fill and
+# the encoder drops frames instead of using up the Pi's RAM.
+# ---------------------------------------------------------------------------
+
+
+def stop_client_video_recording(wait_seconds: float = 10.0) -> bool:
+    """Stop client-mode recording and restore the preview. Safe to call twice."""
+    global CLIENT_VIDEO_PROC, VIDEO_STARTED_MONOTONIC
+    with CAMERA_LOCK:
+        if not (STATE.get("video_recording") and STATE.get("video_mode") == "client"):
+            return False
+        proc = CLIENT_VIDEO_PROC
+        CLIENT_VIDEO_PROC = None
+        try:
+            if CAMERA is not None:
+                CAMERA.stop_recording()
+        except Exception:
+            LOG.exception("Error stopping client-mode video encoder")
+        if proc is not None:
+            try:
+                proc.stdin.close()  # ffmpeg writes the last fragment and exits
+            except Exception:
+                pass
+        elapsed = (
+            time.monotonic() - VIDEO_STARTED_MONOTONIC
+            if VIDEO_STARTED_MONOTONIC is not None else 0.0
+        )
+        STATE["last_video"] = (
+            f"{CLIENT_VIDEO_FILENAME} · sent to the viewing device (not stored on the Pi) · "
+            f"{STATE.get('video_fps', '30')} fps requested · {elapsed:.1f}s"
+        )
+        STATE["video_recording"] = False
+        STATE["video_mode"] = ""
+        STATE["video_path"] = ""
+        STATE["video_started_at"] = ""
+        VIDEO_STARTED_MONOTONIC = None
+        try:
+            start_stream_unlocked()
+        except Exception as restore_exc:
+            STATE["camera_error"] = str(restore_exc)
+            LOG.exception("Failed to restore preview after client-mode recording")
+
+    if proc is not None:
+        try:
+            proc.wait(timeout=wait_seconds)
+        except subprocess.TimeoutExpired:
+            LOG.warning("ffmpeg did not exit in time; killing it")
+            proc.kill()
+    LOG.info("Client-mode recording stopped after %.1fs", elapsed)
+    return True
+
+
+@APP.route("/video-client/start", methods=["POST"])
+def start_client_video() -> Any:
+    global CLIENT_VIDEO_PROC, CLIENT_VIDEO_TOKEN, CLIENT_VIDEO_CONSUMED
+    global CLIENT_VIDEO_FILENAME, VIDEO_STARTED_MONOTONIC
+
+    resolution = selected_video_resolution(
+        request.form.get("video_resolution", STATE.get("video_resolution", "1280x720"))
+    )
+    fps_value = selected_video_fps(request.form.get("video_fps", STATE.get("video_fps", "30")))
+    if CAMERA is None:
+        return jsonify(ok=False, error=STATE.get("camera_error") or "Camera is not available."), 503
+    if H264Encoder is None or FileOutput is None:
+        return jsonify(ok=False, error="H.264 encoding is unavailable in this Picamera2 installation."), 503
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        return jsonify(ok=False, error="ffmpeg is not installed (sudo apt install ffmpeg)."), 503
+
+    width, height = parse_resolution(resolution)
+    fps = int(fps_value)
+    frame_duration_us = round(1_000_000 / fps)
+    bitrate = VIDEO_CLIENT_BITRATES[resolution]
+    proc: Optional[subprocess.Popen] = None
+    camera_reconfigured = False
+    try:
+        with CAMERA_LOCK:
+            if STATE.get("video_recording"):
+                return jsonify(ok=False, error="Video recording is already running."), 409
+            STATE["video_resolution"] = resolution
+            STATE["video_fps"] = fps_value
+
+            proc = subprocess.Popen(
+                [
+                    ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                    "-f", "h264", "-framerate", str(fps), "-i", "pipe:0",
+                    "-c", "copy",
+                    "-f", "mp4",
+                    "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                    "pipe:1",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                bufsize=0,
+            )
+
+            camera_reconfigured = True
+            stop_camera_unlocked()
+            controls: dict[str, Any] = {}
+            supported = getattr(CAMERA, "camera_controls", {}) or {}
+            if "FrameDurationLimits" in supported:
+                controls["FrameDurationLimits"] = (frame_duration_us, frame_duration_us)
+            video_config = CAMERA.create_video_configuration(
+                main={"size": (width, height), "format": "YUV420"},
+                controls=controls,
+                buffer_count=6,
+            )
+            CAMERA.configure(video_config)
+            # repeat=True resends SPS/PPS headers and iperiod gives a keyframe
+            # every second, so fragments stay small and a cut-off file plays.
+            encoder = H264Encoder(bitrate=bitrate, repeat=True, iperiod=fps)
+            STREAM_OUTPUT.clear()
+            CAMERA.start_recording(encoder, FileOutput(proc.stdin))
+
+            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            CLIENT_VIDEO_FILENAME = f"AstroVideo_{timestamp}_{width}x{height}_{fps}fps.mp4"
+            CLIENT_VIDEO_PROC = proc
+            CLIENT_VIDEO_TOKEN = os.urandom(16).hex()
+            CLIENT_VIDEO_CONSUMED = False
+            VIDEO_STARTED_MONOTONIC = time.monotonic()
+            STATE["video_recording"] = True
+            STATE["video_mode"] = "client"
+            STATE["video_path"] = ""
+            STATE["video_started_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            STATE["last_video"] = f"Recording {CLIENT_VIDEO_FILENAME} straight to the viewing device"
+            STATE["camera_error"] = ""
+            token = CLIENT_VIDEO_TOKEN
+        LOG.info("Started client-mode recording %sx%s %s fps at %s b/s", width, height, fps, bitrate)
+        return jsonify(ok=True, download_url=url_for("download_client_video", token=token))
+    except Exception as exc:
+        LOG.exception("Could not start client-mode recording")
+        STATE["video_recording"] = False
+        STATE["video_mode"] = ""
+        CLIENT_VIDEO_PROC = None
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if camera_reconfigured:
+            try:
+                with CAMERA_LOCK:
+                    start_stream_unlocked()
+            except Exception as restore_exc:
+                STATE["camera_error"] = str(restore_exc)
+        return jsonify(ok=False, error=str(exc)), 500
+
+
+@APP.route("/video-client/download/<token>", methods=["GET"])
+def download_client_video(token: str) -> Any:
+    global CLIENT_VIDEO_CONSUMED
+    with CAMERA_LOCK:
+        proc = CLIENT_VIDEO_PROC
+        if (
+            proc is None
+            or STATE.get("video_mode") != "client"
+            or token != CLIENT_VIDEO_TOKEN
+            or CLIENT_VIDEO_CONSUMED
+        ):
+            abort(404, description="No recording is waiting to be downloaded.")
+        CLIENT_VIDEO_CONSUMED = True
+        filename = CLIENT_VIDEO_FILENAME
+    stdout = proc.stdout
+
+    def generate():
+        finished = False
+        try:
+            while True:
+                chunk = stdout.read(64 * 1024)
+                if not chunk:
+                    finished = True  # ffmpeg exited after the stop button
+                    break
+                yield chunk
+        finally:
+            if not finished:
+                # The browser closed or cancelled the download: stop recording
+                # so the camera and preview are not left in video mode.
+                LOG.warning("Video download ended early; stopping recording")
+                stop_client_video_recording(wait_seconds=3.0)
+
+    return Response(
+        generate(),
+        mimetype="video/mp4",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@APP.route("/video-client/stop", methods=["POST"])
+def stop_client_video() -> Any:
+    if not stop_client_video_recording():
+        return jsonify(ok=False, error="No recording to this device is active."), 400
+    return jsonify(ok=True)
 
 
 def run_sd_write_test(directory: Path, test_bytes: int = SD_TEST_BYTES) -> tuple[float, float]:
